@@ -1,9 +1,13 @@
 // ==UserScript==
 // @name         Antigravity 文本图防变形 (禁止折行 + 横向滚动)
-// @namespace    https://antigravity.google.com/
-// @version      1.0.0
+// @namespace    https://github.com/Penrix/userscripts
+// @version      1.0.1
 // @description  修复 Antigravity 网页端在手机浏览器上 ASCII 文本图与代码块强制折行变形的问题。支持 Shadow DOM 穿透、动态流式输出监听及多档字号切换。
-// @author       Penrix & Gemini
+// @author       Penrix
+// @license      MIT
+// @homepageURL  https://github.com/Penrix/userscripts
+// @downloadURL  https://raw.githubusercontent.com/Penrix/userscripts/main/scripts/antigravity-ascii-nowrap.user.js
+// @updateURL    https://raw.githubusercontent.com/Penrix/userscripts/main/scripts/antigravity-ascii-nowrap.user.js
 // @match        https://antigravity.google.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
