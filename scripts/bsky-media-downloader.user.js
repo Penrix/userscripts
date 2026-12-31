@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky 媒体原图/视频下载器
 // @namespace    https://github.com/Penrix/userscripts
-// @version      1.0.3
+// @version      1.0.4
 // @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
 // @author       Penrix
 // @license      MIT
@@ -30,10 +30,7 @@
   const BTN_CLASS = 'penrix-bsky-dl-btn';
   const TOAST_ID = 'penrix-bsky-dl-toast';
   const STORAGE_PREFER_BLOB = 'penrix_bsky_dl_prefer_blob_v1';
-  const STORAGE_HIDE_SHARE = 'penrix_bsky_dl_hide_share_v1';
-  const SHARE_HIDDEN_CLASS = 'penrix-bsky-share-hidden';
   const WRAP_CLASS = 'penrix-bsky-dl-wrap';
-  const MENU_SHARE_CLASS = 'penrix-bsky-menu-share';
   const PUBLIC_API = 'https://public.api.bsky.app';
   const FALLBACK_PDS = 'https://bsky.social';
 
@@ -42,9 +39,6 @@
   const postCache = new Map();
 
   let preferOriginalBlob = loadPref(STORAGE_PREFER_BLOB, true);
-  let hideShareInBar = loadPref(STORAGE_HIDE_SHARE, true);
-  let lastOverflowShareBtn = null;
-  let lastOverflowAt = 0;
 
   function loadPref(key, fallback) {
     try {
@@ -66,14 +60,14 @@
 
   function injectStyle() {
     const css = `
-      .${SHARE_HIDDEN_CLASS} {
-        display: none !important;
-      }
       .${WRAP_CLASS} {
         display: inline-flex;
         align-items: center;
         justify-content: flex-start;
         flex-shrink: 0;
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
       }
       .${BTN_CLASS} {
         appearance: none;
@@ -81,9 +75,9 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        min-width: 28px;
-        height: 28px;
-        padding: 0 5px;
+        min-width: 26px;
+        height: 26px;
+        padding: 4px;
         margin: 0;
         border: none;
         border-radius: 999px;
@@ -92,6 +86,7 @@
         opacity: 1;
         cursor: pointer;
         flex-shrink: 0;
+        box-sizing: border-box;
         touch-action: manipulation;
         -webkit-tap-highlight-color: transparent;
         transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
@@ -830,104 +825,52 @@
     return node && node.parentElement === bar ? node : null;
   }
 
-  function bindOverflowShareCapture(postEl, shareBtn, dropdownBtn) {
-    if (!dropdownBtn || dropdownBtn.dataset.penrixShareBound === '1') return;
-    dropdownBtn.dataset.penrixShareBound = '1';
-    dropdownBtn.addEventListener('click', () => {
-      if (hideShareInBar && shareBtn) {
-        lastOverflowShareBtn = shareBtn;
-        lastOverflowAt = Date.now();
-        setTimeout(() => tryInjectShareMenuItem(), 60);
-        setTimeout(() => tryInjectShareMenuItem(), 180);
-      } else {
-        lastOverflowShareBtn = null;
-      }
-    }, true);
-  }
-
-  function shareSvgIcon() {
-    return '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="display:block;flex-shrink:0"><path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>';
-  }
-
-  function tryInjectShareMenuItem() {
-    if (!lastOverflowShareBtn || Date.now() - lastOverflowAt > 2500) return;
-    const menus = document.querySelectorAll('[role="menu"]');
-    for (const menu of menus) {
-      if (menu.querySelector(`.${MENU_SHARE_CLASS}`)) continue;
-      const sample = menu.querySelector('[role="menuitem"]');
-      if (!sample) continue;
-
-      const item = document.createElement('div');
-      item.setAttribute('role', 'menuitem');
-      item.setAttribute('tabindex', '0');
-      item.className = `${MENU_SHARE_CLASS} ${sample.className || ''}`.trim();
-      const cs = getComputedStyle(sample);
-      item.style.display = 'flex';
-      item.style.alignItems = 'center';
-      item.style.justifyContent = 'space-between';
-      item.style.padding = cs.padding || '10px 14px';
-      item.style.gap = cs.gap || '10px';
-      item.style.cursor = 'pointer';
-      item.style.color = cs.color;
-      item.style.fontSize = cs.fontSize || '14px';
-      item.style.fontWeight = cs.fontWeight || '500';
-      item.style.borderRadius = cs.borderRadius || '6px';
-      item.innerHTML = `<span>分享</span>${shareSvgIcon()}`;
-
-      item.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const targetBtn = lastOverflowShareBtn;
-        lastOverflowShareBtn = null;
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        if (document.body) {
-          document.body.click();
-        }
-        setTimeout(() => {
-          try {
-            if (targetBtn) targetBtn.click();
-          } catch (_) {}
-        }, 60);
-      });
-
-      menu.insertBefore(item, menu.firstChild);
-    }
-  }
-
-  function applyActionBarLayout(postEl, bar) {
-    const shareBtn = bar.querySelector('[data-testid="postShareBtn"]') || postEl.querySelector('[data-testid="postShareBtn"]');
-    const dropdownBtn = bar.querySelector('[data-testid="postDropdownBtn"]') || postEl.querySelector('[data-testid="postDropdownBtn"]');
-    const shareWrap = directChildInBar(bar, shareBtn);
-
-    if (shareBtn && dropdownBtn) {
-      bindOverflowShareCapture(postEl, shareBtn, dropdownBtn);
-    }
-
-    if (hideShareInBar && shareBtn && dropdownBtn) {
-      const hideTarget = (shareWrap && shareWrap !== directChildInBar(bar, dropdownBtn)) ? shareWrap : shareBtn;
-      hideTarget.classList.add(SHARE_HIDDEN_CLASS);
-    } else if (shareBtn) {
-      if (shareWrap) shareWrap.classList.remove(SHARE_HIDDEN_CLASS);
-      shareBtn.classList.remove(SHARE_HIDDEN_CLASS);
-    }
-  }
-
-  function matchSiblingWrapperStyle(wrap, bar) {
+  function matchSiblingWrapperStyle(wrap, btn, bar) {
+    // 优先参考原生无计数小图标按钮（分享 / 书签 / 更多）以保持手机窄屏下等距排布
     const refBtn =
+      bar.querySelector('[data-testid="postShareBtn"]') ||
       bar.querySelector('[data-testid="postBookmarkBtn"]') ||
+      bar.querySelector('[data-testid="postDropdownBtn"]') ||
       bar.querySelector('[data-testid="likeBtn"]') ||
       bar.querySelector('[data-testid="replyBtn"]');
     const refWrap = directChildInBar(bar, refBtn);
-    if (!refWrap) return;
-    const cs = getComputedStyle(refWrap);
-    if (cs.flex && cs.flex !== '0 1 auto') {
-      wrap.style.flex = cs.flex;
+    if (refWrap) {
+      const cs = getComputedStyle(refWrap);
+      if (cs.flex && cs.flex !== '0 1 auto') {
+        wrap.style.flex = cs.flex;
+      } else {
+        wrap.style.flex = '1 1 0%';
+      }
+      wrap.style.minWidth = '0';
+      wrap.style.display = 'inline-flex';
+      wrap.style.alignItems = cs.alignItems || 'center';
+      wrap.style.justifyContent = cs.justifyContent || 'flex-start';
+      if (cs.marginLeft) wrap.style.marginLeft = cs.marginLeft;
+      if (cs.marginRight) wrap.style.marginRight = cs.marginRight;
     } else {
       wrap.style.flex = '1 1 0%';
+      wrap.style.minWidth = '0';
+      wrap.style.display = 'inline-flex';
+      wrap.style.alignItems = 'center';
+      wrap.style.justifyContent = 'flex-start';
     }
-    wrap.style.minWidth = '0';
-    wrap.style.justifyContent = cs.justifyContent || 'flex-start';
-    wrap.style.alignItems = cs.alignItems || 'center';
+
+    if (refBtn && btn) {
+      const bcs = getComputedStyle(refBtn);
+      if (bcs.padding && bcs.padding !== '0px') {
+        btn.style.padding = bcs.padding;
+      }
+      const refSvg = refBtn.querySelector('svg');
+      const btnSvg = btn.querySelector('svg');
+      if (refSvg && btnSvg) {
+        const rect = refSvg.getBoundingClientRect();
+        if (rect.width >= 14 && rect.width <= 24) {
+          const sz = `${Math.round(rect.width)}px`;
+          btnSvg.style.width = sz;
+          btnSvg.style.height = sz;
+        }
+      }
+    }
   }
 
   function scanAndInject() {
@@ -937,20 +880,19 @@
 
     for (const postEl of posts) {
       const bar = findActionBar(postEl);
-      if (bar) {
-        applyActionBarLayout(postEl, bar);
-      }
-
       const existing = postEl.querySelector(`.${BTN_CLASS}`);
       if (existing) {
-        if (bar) syncButtonColor(existing, bar);
+        if (bar) {
+          syncButtonColor(existing, bar);
+          const wrap = existing.closest(`.${WRAP_CLASS}`);
+          if (wrap) matchSiblingWrapperStyle(wrap, existing, bar);
+        }
         continue;
       }
       if (!hasMediaElement(postEl) || !bar) continue;
 
       const wrap = document.createElement('div');
       wrap.className = WRAP_CLASS;
-      matchSiblingWrapperStyle(wrap, bar);
 
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -968,25 +910,26 @@
 
       wrap.appendChild(btn);
 
-      // 将下载按钮排在「点赞 · 收藏 · 下载 · ···」位置
+      // 保留原生分享按钮，将下载按钮放在书签/分享之后、··· 之前，保持与原生图标等距协调
       const dropdownBtn = bar.querySelector('[data-testid="postDropdownBtn"]') || postEl.querySelector('[data-testid="postDropdownBtn"]');
       const dropdownWrap = directChildInBar(bar, dropdownBtn);
+      const shareBtn = bar.querySelector('[data-testid="postShareBtn"]');
+      const shareWrap = directChildInBar(bar, shareBtn);
       const bookmarkBtn = bar.querySelector('[data-testid="postBookmarkBtn"]');
       const bookmarkWrap = directChildInBar(bar, bookmarkBtn);
 
       if (dropdownWrap) {
         bar.insertBefore(wrap, dropdownWrap);
+      } else if (shareWrap && shareWrap.nextSibling) {
+        bar.insertBefore(wrap, shareWrap.nextSibling);
       } else if (bookmarkWrap && bookmarkWrap.nextSibling) {
         bar.insertBefore(wrap, bookmarkWrap.nextSibling);
       } else {
         bar.appendChild(wrap);
       }
 
+      matchSiblingWrapperStyle(wrap, btn, bar);
       syncButtonColor(btn, bar);
-    }
-
-    if (lastOverflowShareBtn) {
-      tryInjectShareMenuItem();
     }
   }
 
@@ -1001,19 +944,6 @@
           preferOriginalBlob
             ? '已切换：优先下载原图 (com.atproto.sync.getBlob)'
             : '已切换：优先下载 CDN feed_fullsize（更快）'
-        );
-      }
-    );
-    GM_registerMenuCommand(
-      `操作栏精简：${hideShareInBar ? '隐藏分享（移入 ··· 菜单）' : '保留原生分享按钮'}（点击切换）`,
-      () => {
-        hideShareInBar = !hideShareInBar;
-        savePref(STORAGE_HIDE_SHARE, hideShareInBar);
-        scanAndInject();
-        showToast(
-          hideShareInBar
-            ? '已隐藏分享按钮并移至 ··· 菜单，操作栏按「点赞 · 收藏 · 下载」排序'
-            : '已恢复原生分享按钮显示'
         );
       }
     );
