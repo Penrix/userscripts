@@ -9,7 +9,7 @@
 | 脚本名称 | 适用站点 | 功能说明 | 版本 | 安装链接 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Antigravity 文本图防变形** | `antigravity.google.com` | 精准修复手机端 `.md-code-surface / .line-content` 强制折行问题，内置代码块顶栏一键切换按钮（标准横滑 / 紧凑横滑 / 全览缩放 / 原版折行） | `1.1.0` | [一键安装 / 更新](https://raw.githubusercontent.com/Penrix/userscripts/main/scripts/antigravity-ascii-nowrap.user.js) |
-| **Bluesky 媒体原图/视频下载器** | `bsky.app` | 帖子操作栏一键下载原图、原视频与 GIF（优先 AT Protocol `com.atproto.sync.getBlob`，图片自动回退 CDN `feed_fullsize`），适配桌面与手机 Edge 深浅色主题 | `1.0.0` | [一键安装 / 更新](https://raw.githubusercontent.com/Penrix/userscripts/main/scripts/bsky-media-downloader.user.js) |
+| **Bluesky 媒体原图/视频下载器** | `bsky.app` | 帖子操作栏一键下载原图、原视频与 GIF（优先 AT Protocol `com.atproto.sync.getBlob`，图片自动回退 CDN `feed_fullsize`），适配桌面与手机 Edge 深浅色主题 | `1.0.1` | [一键安装 / 更新](https://raw.githubusercontent.com/Penrix/userscripts/main/scripts/bsky-media-downloader.user.js) |
 
 ## 自用维护约定
 

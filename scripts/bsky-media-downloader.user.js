@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky 媒体原图/视频下载器
 // @namespace    https://github.com/Penrix/userscripts
-// @version      1.0.0
+// @version      1.0.1
 // @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
 // @author       Penrix
 // @license      MIT
@@ -72,8 +72,8 @@
         border: none;
         border-radius: 999px;
         background: transparent;
-        color: inherit;
-        opacity: 0.72;
+        color: var(--penrix-bsky-dl-color, rgb(66, 87, 108));
+        opacity: 1;
         cursor: pointer;
         flex-shrink: 0;
         touch-action: manipulation;
@@ -200,6 +200,7 @@
           responseType,
           timeout,
           anonymous: true,
+          onprogress: typeof options.onProgress === 'function' ? options.onProgress : undefined,
           onload: (res) => {
             if (res.status >= 200 && res.status < 300) {
               resolve({
@@ -225,7 +226,23 @@
         .then(async (r) => {
           clearTimeout(t);
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const payload = responseType === 'blob' ? await r.blob() : await r.text();
+          let payload;
+          if (responseType === 'blob' && typeof options.onProgress === 'function' && r.body && typeof r.body.getReader === 'function') {
+            const total = Number(r.headers.get('content-length')) || 0;
+            const reader = r.body.getReader();
+            const chunks = [];
+            let loaded = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              chunks.push(value);
+              loaded += value.byteLength;
+              options.onProgress({ loaded, total, lengthComputable: total > 0 });
+            }
+            payload = new Blob(chunks, { type: r.headers.get('content-type') || '' });
+          } else {
+            payload = responseType === 'blob' ? await r.blob() : await r.text();
+          }
           resolve({
             status: r.status,
             response: payload,
@@ -303,6 +320,58 @@
       node = node.parentElement;
     }
     return anchor.parentElement;
+  }
+
+  function isValidIconColor(color) {
+    if (!color) return false;
+    const c = color.trim().toLowerCase();
+    return c !== '' && c !== 'none' && c !== 'transparent' && c !== 'currentcolor' && c !== 'inherit';
+  }
+
+  function isPureBlack(color) {
+    const c = String(color || '').replace(/\s+/g, '').toLowerCase();
+    return c === '#000' || c === '#000000' || c === 'rgb(0,0,0)' || c === 'rgba(0,0,0,1)';
+  }
+
+  function getActionBarIconColor(bar) {
+    if (!bar) return '';
+    // 优先取未激活状态的中性图标色（reply / share / bookmark 不会因点赞/转发变红变绿）
+    const preferred = bar.querySelectorAll(
+      '[data-testid="replyBtn"], [data-testid="postShareBtn"], [data-testid="postBookmarkBtn"], [data-testid="repostBtn"], [data-testid="likeBtn"]'
+    );
+    let fallbackBlack = '';
+    for (const sib of preferred) {
+      const candidates = [];
+      const svg = sib.querySelector('svg');
+      if (svg) {
+        const path = svg.querySelector('path, circle, line, polyline, rect');
+        if (path) {
+          const ps = getComputedStyle(path);
+          candidates.push(path.getAttribute('fill'), path.getAttribute('stroke'), ps.fill, ps.stroke);
+        }
+        const ss = getComputedStyle(svg);
+        candidates.push(svg.getAttribute('fill'), svg.getAttribute('stroke'), ss.color);
+      }
+      const label = sib.querySelector('div, span');
+      if (label) {
+        candidates.push(getComputedStyle(label).color);
+      }
+      candidates.push(getComputedStyle(sib).color);
+
+      for (const raw of candidates) {
+        if (!isValidIconColor(raw)) continue;
+        if (!isPureBlack(raw)) return raw;
+        if (!fallbackBlack) fallbackBlack = raw;
+      }
+    }
+    return fallbackBlack;
+  }
+
+  function syncButtonColor(btn, bar) {
+    const color = getActionBarIconColor(bar);
+    if (color && btn.style.getPropertyValue('--penrix-bsky-dl-color') !== color) {
+      btn.style.setProperty('--penrix-bsky-dl-color', color);
+    }
   }
 
   function sanitizeName(str) {
@@ -520,7 +589,7 @@
     return items;
   }
 
-  async function downloadBlobWithFallback(item) {
+  async function downloadBlobWithFallback(item, onProgress) {
     const candidates = [];
 
     if (item.kind === 'gif' && item.directUrl) {
@@ -560,7 +629,11 @@
     let lastErr = null;
     for (const c of candidates) {
       try {
-        const res = await gmRequest(c.url, { responseType: 'blob', timeout: 45000 });
+        const res = await gmRequest(c.url, {
+          responseType: 'blob',
+          timeout: item.kind === 'video' ? 120000 : 45000,
+          onProgress: item.kind === 'video' ? onProgress : undefined,
+        });
         const blob = res.response;
         if (blob && blob.size > 0) {
           const headerMime = getHeaderContentType(res.headers);
@@ -625,13 +698,35 @@
       let ok = 0;
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
+        const prefix = items.length > 1 ? ` (${i + 1}/${items.length})` : '';
         if (items.length > 1) {
-          showToast(`正在下载 ${i + 1}/${items.length}...`);
+          showToast(item.kind === 'video' ? `正在拉取原视频${prefix}...` : `正在下载 ${i + 1}/${items.length}...`);
         } else {
           showToast(item.kind === 'video' ? '正在拉取原视频...' : '正在拉取原图...');
         }
 
-        const { blob, mime, url } = await downloadBlobWithFallback(item);
+        let lastProgressToast = 0;
+        let lastPct = -1;
+        const onVideoProgress = (e) => {
+          if (!e || typeof e.loaded !== 'number' || e.loaded <= 0) return;
+          const now = Date.now();
+          const hasTotal = (e.lengthComputable && e.total > 0) || e.total > 0;
+          if (hasTotal) {
+            const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+            if (pct === lastPct && now - lastProgressToast < 500) return;
+            if (pct < 100 && now - lastProgressToast < 180) return;
+            lastPct = pct;
+            lastProgressToast = now;
+            showToast(`正在拉取原视频${prefix} ${pct}%...`, 4000);
+          } else {
+            if (now - lastProgressToast < 250) return;
+            lastProgressToast = now;
+            const mb = (e.loaded / (1024 * 1024)).toFixed(1);
+            showToast(`正在拉取原视频${prefix} ${mb} MB...`, 4000);
+          }
+        };
+
+        const { blob, mime, url } = await downloadBlobWithFallback(item, onVideoProgress);
         const ext = extFromMimeOrUrl(mime, url);
         const safeHandle = sanitizeName(item.handle);
         const safeRkey = sanitizeName(item.rkey);
@@ -661,7 +756,11 @@
     );
 
     for (const postEl of posts) {
-      if (postEl.querySelector(`.${BTN_CLASS}`)) continue;
+      const existing = postEl.querySelector(`.${BTN_CLASS}`);
+      if (existing) {
+        syncButtonColor(existing, existing.parentElement);
+        continue;
+      }
       if (!hasMediaElement(postEl)) continue;
 
       const bar = findActionBar(postEl);
@@ -682,6 +781,7 @@
       });
 
       bar.appendChild(btn);
+      syncButtonColor(btn, bar);
     }
   }
 
