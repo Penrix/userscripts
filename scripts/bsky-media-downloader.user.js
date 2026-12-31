@@ -1,0 +1,729 @@
+// ==UserScript==
+// @name         Bluesky 媒体原图/视频下载器
+// @namespace    https://github.com/Penrix/userscripts
+// @version      1.0.0
+// @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
+// @author       Penrix
+// @license      MIT
+// @homepageURL  https://github.com/Penrix/userscripts
+// @downloadURL  https://raw.githubusercontent.com/Penrix/userscripts/main/scripts/bsky-media-downloader.user.js
+// @updateURL    https://raw.githubusercontent.com/Penrix/userscripts/main/scripts/bsky-media-downloader.user.js
+// @match        https://bsky.app/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_addStyle
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @connect      public.api.bsky.app
+// @connect      bsky.social
+// @connect      plc.directory
+// @connect      cdn.bsky.app
+// @connect      video.bsky.app
+// @connect      media.tenor.com
+// @connect      *
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const BTN_CLASS = 'penrix-bsky-dl-btn';
+  const TOAST_ID = 'penrix-bsky-dl-toast';
+  const STORAGE_PREFER_BLOB = 'penrix_bsky_dl_prefer_blob_v1';
+  const PUBLIC_API = 'https://public.api.bsky.app';
+  const FALLBACK_PDS = 'https://bsky.social';
+
+  // 内存缓存：降低重复请求
+  const pdsCache = new Map();
+  const postCache = new Map();
+
+  let preferOriginalBlob = loadPref(STORAGE_PREFER_BLOB, true);
+
+  function loadPref(key, fallback) {
+    try {
+      if (typeof GM_getValue === 'function') {
+        const val = GM_getValue(key, fallback);
+        return typeof val === 'boolean' ? val : fallback;
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
+  function savePref(key, val) {
+    try {
+      if (typeof GM_setValue === 'function') {
+        GM_setValue(key, val);
+      }
+    } catch (_) {}
+  }
+
+  function injectStyle() {
+    const css = `
+      .${BTN_CLASS} {
+        appearance: none;
+        -webkit-appearance: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 28px;
+        height: 28px;
+        padding: 0 5px;
+        margin: 0;
+        border: none;
+        border-radius: 999px;
+        background: transparent;
+        color: inherit;
+        opacity: 0.72;
+        cursor: pointer;
+        flex-shrink: 0;
+        touch-action: manipulation;
+        -webkit-tap-highlight-color: transparent;
+        transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+      }
+      .${BTN_CLASS}:hover,
+      .${BTN_CLASS}:active {
+        opacity: 1;
+        background-color: rgba(16, 131, 254, 0.12);
+        color: #1083fe;
+      }
+      .${BTN_CLASS}[data-state="loading"] {
+        opacity: 1;
+        color: #1083fe;
+        pointer-events: none;
+      }
+      .${BTN_CLASS}[data-state="done"] {
+        opacity: 1;
+        color: #22c55e;
+      }
+      .${BTN_CLASS}[data-state="error"] {
+        opacity: 1;
+        color: #ef4444;
+      }
+      .${BTN_CLASS} svg {
+        width: 18px;
+        height: 18px;
+        display: block;
+      }
+      @keyframes penrix-bsky-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
+      .${BTN_CLASS}[data-state="loading"] svg {
+        animation: penrix-bsky-spin 0.9s linear infinite;
+      }
+      .${BTN_CLASS}-count {
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1;
+        margin-left: 2px;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      #${TOAST_ID} {
+        position: fixed;
+        bottom: 84px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 2147483647;
+        max-width: 88vw;
+        background: rgba(18, 22, 28, 0.92);
+        color: #f8fafc;
+        padding: 8px 16px;
+        border-radius: 999px;
+        font-size: 13px;
+        line-height: 1.4;
+        font-family: system-ui, -apple-system, sans-serif;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.22s ease;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #${TOAST_ID}[data-show="1"] {
+        opacity: 1;
+      }
+    `;
+
+    if (typeof GM_addStyle === 'function') {
+      try {
+        GM_addStyle(css);
+        return;
+      } catch (_) {}
+    }
+
+    const head = document.head || document.documentElement;
+    if (!head || document.getElementById('penrix-bsky-dl-style')) return;
+    const style = document.createElement('style');
+    style.id = 'penrix-bsky-dl-style';
+    style.textContent = css;
+    head.appendChild(style);
+  }
+
+  function svgIcon(state) {
+    if (state === 'loading') {
+      return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9"/></svg>';
+    }
+    if (state === 'done') {
+      return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>';
+    }
+    if (state === 'error') {
+      return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+    }
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 19h14"/></svg>';
+  }
+
+  function showToast(msg, duration = 2600) {
+    let el = document.getElementById(TOAST_ID);
+    if (!el) {
+      el = document.createElement('div');
+      el.id = TOAST_ID;
+      (document.body || document.documentElement).appendChild(el);
+    }
+    el.textContent = msg;
+    el.setAttribute('data-show', '1');
+    clearTimeout(el._timer);
+    el._timer = setTimeout(() => {
+      el.setAttribute('data-show', '0');
+    }, duration);
+  }
+
+  function gmRequest(url, options = {}) {
+    return new Promise((resolve, reject) => {
+      const responseType = options.responseType || 'text';
+      const timeout = options.timeout || 30000;
+
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: 'GET',
+          url,
+          responseType,
+          timeout,
+          anonymous: true,
+          onload: (res) => {
+            if (res.status >= 200 && res.status < 300) {
+              resolve({
+                status: res.status,
+                response: res.response,
+                responseText: res.responseText,
+                headers: res.responseHeaders || '',
+              });
+            } else {
+              reject(new Error(`HTTP ${res.status}`));
+            }
+          },
+          onerror: () => reject(new Error('Network error')),
+          ontimeout: () => reject(new Error('Request timeout')),
+        });
+        return;
+      }
+
+      // 降级到 fetch（若用户环境无 GM_xmlhttpRequest）
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), timeout);
+      fetch(url, { signal: controller.signal })
+        .then(async (r) => {
+          clearTimeout(t);
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const payload = responseType === 'blob' ? await r.blob() : await r.text();
+          resolve({
+            status: r.status,
+            response: payload,
+            responseText: responseType === 'blob' ? '' : payload,
+            headers: r.headers.get('content-type') || '',
+          });
+        })
+        .catch((err) => {
+          clearTimeout(t);
+          reject(err);
+        });
+    });
+  }
+
+  async function fetchJSON(url) {
+    const res = await gmRequest(url, { responseType: 'text', timeout: 15000 });
+    return JSON.parse(res.responseText);
+  }
+
+  function parsePostUrl(href) {
+    if (!href) return null;
+    const m = href.match(/\/profile\/([^/?#]+)\/post\/([^/?#]+)/);
+    if (!m) return null;
+    return {
+      actor: decodeURIComponent(m[1]),
+      rkey: decodeURIComponent(m[2]),
+    };
+  }
+
+  function extractPostRef(postEl) {
+    // 优先取帖子主体链接（排除引用帖内部链接）
+    const links = postEl.querySelectorAll('a[href*="/post/"]');
+    for (const a of links) {
+      const ref = parsePostUrl(a.getAttribute('href'));
+      if (ref) return ref;
+    }
+    // 详情页本身没有 <a> 指向当前帖子时，直接从 location.pathname 取
+    if (postEl.matches('[data-testid^="postThreadItem"]')) {
+      return parsePostUrl(location.pathname);
+    }
+    return null;
+  }
+
+  function hasMediaElement(postEl) {
+    return Boolean(
+      postEl.querySelector(
+        'img[src*="cdn.bsky.app/img/feed_"], ' +
+        'img[src*="video.bsky.app"], ' +
+        'img[src*="media.tenor.com"], ' +
+        'video, ' +
+        '[data-testid="videoPlayer"], ' +
+        '[data-testid="imageLayoutItem"]'
+      )
+    );
+  }
+
+  function findActionBar(postEl) {
+    // 优先锚定 Bluesky 原生互动按钮（点赞/转发/回复）所在的共享行容器
+    const anchor =
+      postEl.querySelector('[data-testid="likeBtn"]') ||
+      postEl.querySelector('[data-testid="repostBtn"]') ||
+      postEl.querySelector('[data-testid="replyBtn"]') ||
+      postEl.querySelector('[data-testid="postShareBtn"]');
+    if (!anchor) return null;
+
+    // 向上最多 4 层找同时包含多个互动控件的横向 flex 容器
+    let node = anchor.parentElement;
+    for (let i = 0; i < 4 && node && node !== postEl; i++) {
+      const count = node.querySelectorAll(
+        '[data-testid="replyBtn"], [data-testid="repostBtn"], [data-testid="likeBtn"], [data-testid="postBookmarkBtn"], [data-testid="postShareBtn"]'
+      ).length;
+      if (count >= 3) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return anchor.parentElement;
+  }
+
+  function sanitizeName(str) {
+    return String(str || 'unknown')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .replace(/\s+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^\.+|\.+$/g, '')
+      .slice(0, 64) || 'unknown';
+  }
+
+  function getHeaderContentType(headersStr) {
+    if (!headersStr) return '';
+    if (!headersStr.includes(':')) return headersStr.trim().toLowerCase();
+    const m = headersStr.match(/^content-type:\s*([^\r\n;]+)/im);
+    return m ? m[1].trim().toLowerCase() : '';
+  }
+
+  function extFromMimeOrUrl(mime, url) {
+    const cleanMime = (mime || '').split(';')[0].trim().toLowerCase();
+    const mimeMap = {
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/avif': 'avif',
+      'video/mp4': 'mp4',
+      'video/webm': 'webm',
+      'video/quicktime': 'mov',
+    };
+    if (mimeMap[cleanMime]) return mimeMap[cleanMime];
+
+    const lowerUrl = String(url || '').toLowerCase();
+    if (lowerUrl.includes('@png') || /\.png($|\?)/.test(lowerUrl)) return 'png';
+    if (lowerUrl.includes('@webp') || /\.webp($|\?)/.test(lowerUrl)) return 'webp';
+    if (lowerUrl.includes('@gif') || /\.gif($|\?)/.test(lowerUrl)) return 'gif';
+    if (/\.mp4($|\?)/.test(lowerUrl)) return 'mp4';
+    if (/\.webm($|\?)/.test(lowerUrl)) return 'webm';
+    if (/\.mov($|\?)/.test(lowerUrl)) return 'mov';
+    return 'jpg';
+  }
+
+  function getBlobCid(blobRef) {
+    if (!blobRef) return null;
+    if (typeof blobRef === 'string') return blobRef;
+    if (blobRef.ref && typeof blobRef.ref === 'string') return blobRef.ref;
+    if (blobRef.ref && typeof blobRef.ref.$link === 'string') return blobRef.ref.$link;
+    if (typeof blobRef.$link === 'string') return blobRef.$link;
+    return null;
+  }
+
+  async function resolvePdsEndpoint(did) {
+    if (!did) return FALLBACK_PDS;
+    if (pdsCache.has(did)) return pdsCache.get(did);
+
+    let endpoint = FALLBACK_PDS;
+    try {
+      let didDoc = null;
+      if (did.startsWith('did:plc:')) {
+        didDoc = await fetchJSON(`https://plc.directory/${did}`);
+      } else if (did.startsWith('did:web:')) {
+        const domain = did.slice('did:web:'.length);
+        didDoc = await fetchJSON(`https://${domain}/.well-known/did.json`);
+      }
+      if (didDoc && Array.isArray(didDoc.service)) {
+        const svc = didDoc.service.find(
+          (s) => s.id === '#atproto_pds' || s.type === 'AtprotoPersonalDataServer'
+        );
+        if (svc && typeof svc.serviceEndpoint === 'string') {
+          endpoint = svc.serviceEndpoint.replace(/\/+$/, '');
+        }
+      }
+    } catch (_) {
+      // 解析失败时使用 bsky.social（会自动 302 重定向到对应 PDS）
+      endpoint = FALLBACK_PDS;
+    }
+
+    pdsCache.set(did, endpoint);
+    return endpoint;
+  }
+
+  async function fetchPostData(actor, rkey) {
+    const cacheKey = `${actor}/${rkey}`;
+    if (postCache.has(cacheKey)) return postCache.get(cacheKey);
+
+    const uri = `at://${actor}/app.bsky.feed.post/${rkey}`;
+    const apiUrl = `${PUBLIC_API}/xrpc/app.bsky.feed.getPostThread?uri=${encodeURIComponent(uri)}&depth=0&parentHeight=0`;
+    const data = await fetchJSON(apiUrl);
+    const post = data?.thread?.post;
+    if (!post) throw new Error('未能获取到帖子数据');
+
+    postCache.set(cacheKey, post);
+    return post;
+  }
+
+  function extractMediaItemsFromEmbed(did, handle, rkey, recordEmbed, viewEmbed) {
+    const items = [];
+
+    // 展开 recordWithMedia
+    let rec = recordEmbed;
+    let view = viewEmbed;
+    if (rec && rec.$type === 'app.bsky.embed.recordWithMedia') {
+      rec = rec.media;
+    }
+    if (view && view.$type === 'app.bsky.embed.recordWithMedia#view') {
+      view = view.media;
+    }
+
+    // 1. 图片集合
+    const recImages = Array.isArray(rec?.images) ? rec.images : [];
+    const viewImages = Array.isArray(view?.images) ? view.images : [];
+    const imgCount = Math.max(recImages.length, viewImages.length);
+    if (
+      rec?.$type === 'app.bsky.embed.images' ||
+      view?.$type === 'app.bsky.embed.images#view' ||
+      imgCount > 0
+    ) {
+      for (let i = 0; i < imgCount; i++) {
+        const rImg = recImages[i];
+        const vImg = viewImages[i];
+        const cid = getBlobCid(rImg?.image);
+        const mime = rImg?.image?.mimeType || '';
+        const cdnUrl =
+          vImg?.fullsize ||
+          (cid ? `https://cdn.bsky.app/img/feed_fullsize/plain/${did}/${cid}@jpeg` : '');
+
+        if (cid || cdnUrl) {
+          items.push({
+            kind: 'image',
+            did,
+            handle,
+            rkey,
+            cid,
+            mime,
+            cdnUrl,
+            index: items.length + 1,
+          });
+        }
+      }
+      return items;
+    }
+
+    // 2. 视频
+    if (
+      rec?.$type === 'app.bsky.embed.video' ||
+      view?.$type === 'app.bsky.embed.video#view'
+    ) {
+      const cid = getBlobCid(rec?.video) || view?.cid || null;
+      const mime = rec?.video?.mimeType || 'video/mp4';
+      items.push({
+        kind: 'video',
+        did,
+        handle,
+        rkey,
+        cid,
+        mime,
+        playlist: view?.playlist || '',
+        index: items.length + 1,
+      });
+      return items;
+    }
+
+    // 3. 外链 GIF（如 Tenor）
+    const extUri = rec?.external?.uri || view?.external?.uri || '';
+    if (extUri && (extUri.includes('media.tenor.com') || /\.(gif|mp4|webm)(\?|$)/i.test(extUri))) {
+      items.push({
+        kind: 'gif',
+        did,
+        handle,
+        rkey,
+        directUrl: extUri,
+        mime: /\.mp4(\?|$)/i.test(extUri) ? 'video/mp4' : 'image/gif',
+        index: items.length + 1,
+      });
+      return items;
+    }
+
+    return items;
+  }
+
+  function extractMediaFromPost(post, fallbackRkey) {
+    const did = post?.author?.did || '';
+    const handle = post?.author?.handle || did;
+    const uriParts = String(post?.uri || '').split('/');
+    const rkey = uriParts[uriParts.length - 1] || fallbackRkey;
+
+    let items = extractMediaItemsFromEmbed(
+      did,
+      handle,
+      rkey,
+      post?.record?.embed,
+      post?.embed
+    );
+
+    // 主帖无媒体但包含引用帖时，尝试提取引用帖媒体
+    if (items.length === 0) {
+      const quotedView =
+        post?.embed?.record?.record ||
+        post?.embed?.record ||
+        null;
+      if (quotedView && quotedView.author?.did && Array.isArray(quotedView.embeds) && quotedView.embeds.length > 0) {
+        const qParts = String(quotedView.uri || '').split('/');
+        const qRkey = qParts[qParts.length - 1] || rkey;
+        items = extractMediaItemsFromEmbed(
+          quotedView.author.did,
+          quotedView.author.handle || quotedView.author.did,
+          qRkey,
+          quotedView.value?.embed,
+          quotedView.embeds[0]
+        );
+      }
+    }
+
+    return items;
+  }
+
+  async function downloadBlobWithFallback(item) {
+    const candidates = [];
+
+    if (item.kind === 'gif' && item.directUrl) {
+      candidates.push({ url: item.directUrl, label: 'GIF' });
+    } else if (item.kind === 'video') {
+      if (item.cid) {
+        const pds = await resolvePdsEndpoint(item.did);
+        const blobUrl = `${pds}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(item.did)}&cid=${encodeURIComponent(item.cid)}`;
+        candidates.push({ url: blobUrl, label: 'PDS 原视频' });
+        if (pds !== FALLBACK_PDS) {
+          candidates.push({
+            url: `${FALLBACK_PDS}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(item.did)}&cid=${encodeURIComponent(item.cid)}`,
+            label: 'bsky.social 原视频',
+          });
+        }
+      }
+    } else if (item.kind === 'image') {
+      if (preferOriginalBlob && item.cid) {
+        const pds = await resolvePdsEndpoint(item.did);
+        candidates.push({
+          url: `${pds}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(item.did)}&cid=${encodeURIComponent(item.cid)}`,
+          label: 'PDS 原图',
+        });
+      }
+      if (item.cdnUrl) {
+        candidates.push({ url: item.cdnUrl, label: 'CDN fullsize' });
+      }
+      if (!preferOriginalBlob && item.cid) {
+        const pds = await resolvePdsEndpoint(item.did);
+        candidates.push({
+          url: `${pds}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(item.did)}&cid=${encodeURIComponent(item.cid)}`,
+          label: 'PDS 原图',
+        });
+      }
+    }
+
+    let lastErr = null;
+    for (const c of candidates) {
+      try {
+        const res = await gmRequest(c.url, { responseType: 'blob', timeout: 45000 });
+        const blob = res.response;
+        if (blob && blob.size > 0) {
+          const headerMime = getHeaderContentType(res.headers);
+          const mime = headerMime || blob.type || item.mime || '';
+          return { blob, mime, url: c.url, label: c.label };
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
+    if (item.kind === 'video' && item.playlist) {
+      throw new Error(`无法直下原视频 blob（该视频可能仅存 HLS 流）：${item.playlist}`);
+    }
+    throw lastErr || new Error('没有可用的媒体下载地址');
+  }
+
+  function triggerSave(blob, filename) {
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = filename;
+    a.style.display = 'none';
+    (document.body || document.documentElement).appendChild(a);
+    a.click();
+    setTimeout(() => {
+      a.remove();
+      URL.revokeObjectURL(objUrl);
+    }, 8000);
+  }
+
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  function setBtnState(btn, state, countText = '') {
+    btn.setAttribute('data-state', state);
+    btn.innerHTML = svgIcon(state) + (countText ? `<span class="${BTN_CLASS}-count">${countText}</span>` : '');
+  }
+
+  async function handleDownloadClick(btn, postEl) {
+    const ref = extractPostRef(postEl);
+    if (!ref) {
+      showToast('未识别到帖子链接，请点开详情页再试');
+      setBtnState(btn, 'error');
+      setTimeout(() => setBtnState(btn, 'idle'), 1800);
+      return;
+    }
+
+    setBtnState(btn, 'loading');
+    try {
+      const post = await fetchPostData(ref.actor, ref.rkey);
+      const items = extractMediaFromPost(post, ref.rkey);
+
+      if (items.length === 0) {
+        showToast('这条帖子没有可下载的图片或视频');
+        setBtnState(btn, 'error');
+        setTimeout(() => setBtnState(btn, 'idle'), 1800);
+        return;
+      }
+
+      let ok = 0;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (items.length > 1) {
+          showToast(`正在下载 ${i + 1}/${items.length}...`);
+        } else {
+          showToast(item.kind === 'video' ? '正在拉取原视频...' : '正在拉取原图...');
+        }
+
+        const { blob, mime, url } = await downloadBlobWithFallback(item);
+        const ext = extFromMimeOrUrl(mime, url);
+        const safeHandle = sanitizeName(item.handle);
+        const safeRkey = sanitizeName(item.rkey);
+        const filename = `bsky_${safeHandle}_${safeRkey}_${item.index}.${ext}`;
+
+        triggerSave(blob, filename);
+        ok++;
+        if (i + 1 < items.length) {
+          await sleep(450);
+        }
+      }
+
+      setBtnState(btn, 'done', items.length > 1 ? String(ok) : '');
+      showToast(ok === 1 ? '已保存 1 个媒体文件' : `已保存 ${ok}/${items.length} 个媒体文件`);
+      setTimeout(() => setBtnState(btn, 'idle'), 2600);
+    } catch (err) {
+      console.error('[bsky-media-downloader]', err);
+      setBtnState(btn, 'error');
+      showToast(`下载失败：${err.message || err}`, 3600);
+      setTimeout(() => setBtnState(btn, 'idle'), 2600);
+    }
+  }
+
+  function scanAndInject() {
+    const posts = document.querySelectorAll(
+      '[data-testid^="feedItem-by-"], [data-testid^="postThreadItem-by-"], [data-testid="postThreadItem"]'
+    );
+
+    for (const postEl of posts) {
+      if (postEl.querySelector(`.${BTN_CLASS}`)) continue;
+      if (!hasMediaElement(postEl)) continue;
+
+      const bar = findActionBar(postEl);
+      if (!bar) continue;
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = BTN_CLASS;
+      btn.title = '下载帖子图片 / 视频（优先原文件 getBlob）';
+      btn.setAttribute('aria-label', '下载媒体');
+      btn.setAttribute('data-state', 'idle');
+      btn.innerHTML = svgIcon('idle');
+
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        handleDownloadClick(btn, postEl);
+      });
+
+      bar.appendChild(btn);
+    }
+  }
+
+  function registerMenus() {
+    if (typeof GM_registerMenuCommand !== 'function') return;
+    GM_registerMenuCommand(
+      `图片模式：${preferOriginalBlob ? '优先原图 (getBlob)' : '优先 CDN 高清图'}（点击切换）`,
+      () => {
+        preferOriginalBlob = !preferOriginalBlob;
+        savePref(STORAGE_PREFER_BLOB, preferOriginalBlob);
+        showToast(
+          preferOriginalBlob
+            ? '已切换：优先下载原图 (com.atproto.sync.getBlob)'
+            : '已切换：优先下载 CDN feed_fullsize（更快）'
+        );
+      }
+    );
+  }
+
+  let scanTimer = null;
+  function scheduleScan() {
+    if (scanTimer) return;
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      scanAndInject();
+    }, 300);
+  }
+
+  function boot() {
+    injectStyle();
+    registerMenus();
+    scanAndInject();
+
+    const observer = new MutationObserver(scheduleScan);
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+    });
+
+    // SPA 路由切换与延迟渲染兜底
+    setInterval(scanAndInject, 2500);
+  }
+
+  boot();
+})();
