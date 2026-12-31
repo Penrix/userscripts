@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky 媒体原图/视频下载器
 // @namespace    https://github.com/Penrix/userscripts
-// @version      1.0.1
+// @version      1.0.2
 // @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
 // @author       Penrix
 // @license      MIT
@@ -479,6 +479,61 @@
     }
     if (view && view.$type === 'app.bsky.embed.recordWithMedia#view') {
       view = view.media;
+    }
+
+    // 0. Gallery 混合相册（app.bsky.embed.gallery / #view，支持多图与视频）
+    const recItems = Array.isArray(rec?.items) ? rec.items : [];
+    const viewItems = Array.isArray(view?.items) ? view.items : [];
+    const galleryCount = Math.max(recItems.length, viewItems.length);
+    if (
+      rec?.$type === 'app.bsky.embed.gallery' ||
+      view?.$type === 'app.bsky.embed.gallery#view' ||
+      galleryCount > 0
+    ) {
+      for (let i = 0; i < galleryCount; i++) {
+        const rItem = recItems[i];
+        const vItem = viewItems[i];
+        const isVideo =
+          rItem?.$type === 'app.bsky.embed.gallery#video' ||
+          vItem?.$type === 'app.bsky.embed.gallery#viewVideo' ||
+          Boolean(rItem?.video || vItem?.playlist);
+
+        if (isVideo) {
+          const cid = getBlobCid(rItem?.video) || vItem?.cid || null;
+          const mime = rItem?.video?.mimeType || 'video/mp4';
+          if (cid || vItem?.playlist) {
+            items.push({
+              kind: 'video',
+              did,
+              handle,
+              rkey,
+              cid,
+              mime,
+              playlist: vItem?.playlist || '',
+              index: items.length + 1,
+            });
+          }
+        } else {
+          const cid = getBlobCid(rItem?.image);
+          const mime = rItem?.image?.mimeType || '';
+          const cdnUrl =
+            vItem?.fullsize ||
+            (cid ? `https://cdn.bsky.app/img/feed_fullsize/plain/${did}/${cid}` : '');
+          if (cid || cdnUrl) {
+            items.push({
+              kind: 'image',
+              did,
+              handle,
+              rkey,
+              cid,
+              mime,
+              cdnUrl,
+              index: items.length + 1,
+            });
+          }
+        }
+      }
+      if (items.length > 0) return items;
     }
 
     // 1. 图片集合
