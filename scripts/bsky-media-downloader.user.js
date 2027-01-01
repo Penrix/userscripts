@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky 媒体原图/视频下载器
 // @namespace    https://github.com/Penrix/userscripts
-// @version      1.0.9
+// @version      1.1.0
 // @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
 // @author       Penrix
 // @license      MIT
@@ -30,6 +30,9 @@
   const BTN_CLASS = 'penrix-bsky-dl-btn';
   const TOAST_ID = 'penrix-bsky-dl-toast';
   const STORAGE_PREFER_BLOB = 'penrix_bsky_dl_prefer_blob_v1';
+  const STORAGE_DL_HISTORY = 'penrix_bsky_dl_history_v1';
+  const MAX_HISTORY_KEYS = 5000;
+  const RE_DOWNLOAD_CONFIRM_MS = 3000;
   const WRAP_CLASS = 'penrix-bsky-dl-wrap';
   const ROW_CLASS = 'penrix-bsky-dl-row';
   const LEFT_CLASS = 'penrix-bsky-dl-left';
@@ -40,6 +43,80 @@
   // 内存缓存：降低重复请求
   const pdsCache = new Map();
   const postCache = new Map();
+  const failedItemsMap = new Map();
+  const reDownloadConfirmMap = new Map();
+  let dlHistoryList = [];
+  let dlHistorySet = new Set();
+
+  function loadDlHistory() {
+    try {
+      const raw = localStorage.getItem(STORAGE_DL_HISTORY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        dlHistoryList = parsed.filter((k) => typeof k === 'string' && k).slice(-MAX_HISTORY_KEYS);
+        dlHistorySet = new Set(dlHistoryList);
+      }
+    } catch (_) {}
+  }
+
+  function saveDlHistory() {
+    try {
+      if (dlHistoryList.length > MAX_HISTORY_KEYS) {
+        dlHistoryList = dlHistoryList.slice(-MAX_HISTORY_KEYS);
+        dlHistorySet = new Set(dlHistoryList);
+      }
+      localStorage.setItem(STORAGE_DL_HISTORY, JSON.stringify(dlHistoryList));
+    } catch (_) {}
+  }
+
+  function addHistoryKey(key) {
+    if (!key || dlHistorySet.has(key)) return;
+    dlHistorySet.add(key);
+    dlHistoryList.push(key);
+  }
+
+  function getPostRefKey(ref) {
+    if (!ref || !ref.actor || !ref.rkey) return '';
+    return `post:${String(ref.actor).toLowerCase()}/${String(ref.rkey)}`;
+  }
+
+  function getItemHistoryKey(item) {
+    if (!item) return '';
+    if (item.cid) return `blob:${item.did || ''}/${item.rkey || ''}/${item.cid}`;
+    if (item.directUrl) return `url:${item.directUrl}`;
+    return `item:${item.did || item.handle || ''}/${item.rkey || ''}/${item.index || 1}`;
+  }
+
+  function markPostDownloaded(ref, items) {
+    const pKey = getPostRefKey(ref);
+    if (pKey) addHistoryKey(pKey);
+    if (Array.isArray(items)) {
+      for (const it of items) addHistoryKey(getItemHistoryKey(it));
+    }
+    saveDlHistory();
+  }
+
+  function syncDownloadedVisual(btn, postEl) {
+    const ref = extractPostRef(postEl);
+    if (!ref) return;
+    const pKey = getPostRefKey(ref);
+    const hasFailed = pKey && failedItemsMap.has(pKey) && failedItemsMap.get(pKey).length > 0;
+    if (hasFailed) {
+      btn.setAttribute('data-failed', '1');
+      btn.removeAttribute('data-downloaded');
+      btn.title = `有 ${failedItemsMap.get(pKey).length} 个媒体下载失败，点击仅重试失败项`;
+      return;
+    }
+    btn.removeAttribute('data-failed');
+    if (dlHistorySet.has(pKey)) {
+      btn.setAttribute('data-downloaded', '1');
+      btn.title = '已下载过（3 秒内连点两次可重新下载）';
+    } else {
+      btn.removeAttribute('data-downloaded');
+      btn.title = '下载帖子图片 / 视频（优先原文件 getBlob）';
+    }
+  }
 
   let preferOriginalBlob = loadPref(STORAGE_PREFER_BLOB, true);
 
@@ -129,6 +206,19 @@
       .${BTN_CLASS}[data-state="done"] {
         opacity: 1;
         color: #22c55e;
+      }
+      .${BTN_CLASS}[data-downloaded="1"][data-state="idle"] {
+        color: #16a34a;
+        opacity: 0.92;
+      }
+      .${BTN_CLASS}[data-downloaded="1"][data-state="idle"]:hover,
+      .${BTN_CLASS}[data-downloaded="1"][data-state="idle"]:active {
+        background-color: rgba(22, 163, 74, 0.12);
+        color: #15803d;
+      }
+      .${BTN_CLASS}[data-failed="1"][data-state="idle"] {
+        color: #d97706;
+        opacity: 1;
       }
       .${BTN_CLASS}[data-state="error"] {
         opacity: 1;
@@ -773,10 +863,31 @@
       return;
     }
 
+    const pKey = getPostRefKey(ref);
+    const pendingFailed = failedItemsMap.get(pKey);
+    const isRetryFailed = Array.isArray(pendingFailed) && pendingFailed.length > 0;
+
+    // 若非失败重试且该帖已下载过：3 秒内连点两次才重新下载
+    if (!isRetryFailed && dlHistorySet.has(pKey)) {
+      const now = Date.now();
+      const prevTs = reDownloadConfirmMap.get(pKey) || 0;
+      if (now - prevTs > RE_DOWNLOAD_CONFIRM_MS) {
+        reDownloadConfirmMap.set(pKey, now);
+        showToast('已保存过，3 秒内再点一次重新下载', 2800);
+        return;
+      }
+      reDownloadConfirmMap.delete(pKey);
+    }
+
     setBtnState(btn, 'loading');
     try {
-      const post = await fetchPostData(ref.actor, ref.rkey);
-      const items = extractMediaFromPost(post, ref.rkey);
+      let items;
+      if (isRetryFailed) {
+        items = pendingFailed.slice();
+      } else {
+        const post = await fetchPostData(ref.actor, ref.rkey);
+        items = extractMediaFromPost(post, ref.rkey);
+      }
 
       if (items.length === 0) {
         showToast('这条帖子没有可下载的图片或视频');
@@ -786,10 +897,15 @@
       }
 
       let ok = 0;
+      const succeededItems = [];
+      const failedItems = [];
+
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         const prefix = items.length > 1 ? ` (${i + 1}/${items.length})` : '';
-        if (items.length > 1) {
+        if (isRetryFailed) {
+          showToast(`正在重试失败项${prefix}...`);
+        } else if (items.length > 1) {
           showToast(item.kind === 'video' ? `正在拉取原视频${prefix}...` : `正在下载 ${i + 1}/${items.length}...`);
         } else {
           showToast(item.kind === 'video' ? '正在拉取原视频...' : '正在拉取原图...');
@@ -816,27 +932,59 @@
           }
         };
 
-        const { blob, mime, url } = await downloadBlobWithFallback(item, onVideoProgress);
-        const ext = extFromMimeOrUrl(mime, url);
-        const safeHandle = sanitizeName(item.handle);
-        const safeRkey = sanitizeName(item.rkey);
-        const filename = `bsky_${safeHandle}_${safeRkey}_${item.index}.${ext}`;
+        try {
+          const { blob, mime, url } = await downloadBlobWithFallback(item, onVideoProgress);
+          const ext = extFromMimeOrUrl(mime, url);
+          const safeHandle = sanitizeName(item.handle);
+          const safeRkey = sanitizeName(item.rkey);
+          const filename = `bsky_${safeHandle}_${safeRkey}_${item.index}.${ext}`;
 
-        triggerSave(blob, filename);
-        ok++;
-        if (i + 1 < items.length) {
-          await sleep(450);
+          triggerSave(blob, filename);
+          addHistoryKey(getItemHistoryKey(item));
+          succeededItems.push(item);
+          ok++;
+          if (i + 1 < items.length) {
+            await sleep(450);
+          }
+        } catch (_) {
+          failedItems.push(item);
         }
       }
 
+      if (failedItems.length > 0) {
+        failedItemsMap.set(pKey, failedItems);
+        if (succeededItems.length > 0) saveDlHistory();
+        setBtnState(btn, 'error', `${ok}/${items.length}`);
+        syncDownloadedVisual(btn, postEl);
+        showToast(`完成 ${ok}/${items.length}，失败 ${failedItems.length} 项（再点仅重试失败项）`, 3800);
+        setTimeout(() => {
+          setBtnState(btn, 'idle');
+          syncDownloadedVisual(btn, postEl);
+        }, 2800);
+        return;
+      }
+
+      failedItemsMap.delete(pKey);
+      markPostDownloaded(ref, succeededItems);
       setBtnState(btn, 'done', items.length > 1 ? String(ok) : '');
-      showToast(ok === 1 ? '已保存 1 个媒体文件' : `已保存 ${ok}/${items.length} 个媒体文件`);
-      setTimeout(() => setBtnState(btn, 'idle'), 2600);
+      syncDownloadedVisual(btn, postEl);
+      if (isRetryFailed) {
+        showToast(`已补全重试 ${ok} 个失败媒体`);
+      } else {
+        showToast(ok === 1 ? '已保存 1 个媒体文件' : `已保存 ${ok}/${items.length} 个媒体文件`);
+      }
+      setTimeout(() => {
+        setBtnState(btn, 'idle');
+        syncDownloadedVisual(btn, postEl);
+      }, 2600);
     } catch (err) {
       console.error('[bsky-media-downloader]', err);
       setBtnState(btn, 'error');
       showToast(`下载失败：${err.message || err}`, 3600);
-      setTimeout(() => setBtnState(btn, 'idle'), 2600);
+      setTimeout(() => {
+        setBtnState(btn, 'idle');
+        syncDownloadedVisual(btn, postEl);
+      }, 2600);
     }
   }
 
@@ -1018,6 +1166,7 @@
       const existing = postEl.querySelector(`.${BTN_CLASS}`);
       if (existing) {
         syncButtonColor(existing, bar || (rightInfo && rightInfo.container) || postEl);
+        syncDownloadedVisual(existing, postEl);
         if (rightInfo) {
           const wrap = existing.closest(`.${WRAP_CLASS}`);
           if (wrap) {
@@ -1054,6 +1203,7 @@
       placeDownloadInRightGroup(wrap, btn, rightInfo);
       applyUniformRowLayout(postEl, bar, rightInfo);
       syncButtonColor(btn, bar || rightInfo.container || postEl);
+      syncDownloadedVisual(btn, postEl);
     }
   }
 
@@ -1083,6 +1233,7 @@
   }
 
   function boot() {
+    loadDlHistory();
     injectStyle();
     registerMenus();
     scanAndInject();
