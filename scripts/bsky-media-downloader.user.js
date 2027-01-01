@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky 媒体原图/视频下载器
 // @namespace    https://github.com/Penrix/userscripts
-// @version      1.0.5
+// @version      1.0.6
 // @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
 // @author       Penrix
 // @license      MIT
@@ -828,29 +828,49 @@
   }
 
   function findRightActionGroup(postEl, bar) {
-    const scope = bar || postEl;
-    const bm = scope.querySelector('[data-testid="postBookmarkBtn"]');
-    const sh = scope.querySelector('[data-testid="postShareBtn"]');
-    const dd = scope.querySelector('[data-testid="postDropdownBtn"]');
-    const anchors = [bm, sh, dd].filter(Boolean);
-    if (anchors.length === 0) return null;
-
-    // 寻找同时包含书签 / 分享 / ··· 的最近公共祖先（即 Bluesky 右侧图标容器，不含点赞按钮）
-    const first = anchors[0];
-    let node = first.parentElement;
-    for (let i = 0; i < 4 && node && node !== postEl; i++) {
-      const hasAll = anchors.every((a) => node.contains(a));
-      const hasLike = Boolean(node.querySelector('[data-testid="likeBtn"], [data-testid="replyBtn"]'));
-      if (hasAll && !hasLike) {
-        return { container: node, bm, sh, dd };
-      }
-      node = node.parentElement;
+    // findActionBar() 返回的是左侧互动组（回复/转发/点赞），不能只在 bar 内查找右侧按钮！
+    // 优先在 bar 的父级行容器内查找，避免误命中引用帖；找不到时再回退到整个 postEl
+    const scopes = [];
+    if (bar && bar.parentElement && bar.parentElement !== postEl) {
+      scopes.push(bar.parentElement);
     }
-    // 兜底：若只存在其中 1 个，取其直接非互动容器的父级
-    if (anchors.length >= 2 && dd && dd.parentElement && dd.parentElement.parentElement) {
-      const cand = dd.parentElement.parentElement;
-      if (!cand.querySelector('[data-testid="likeBtn"], [data-testid="replyBtn"]')) {
-        return { container: cand, bm, sh, dd };
+    scopes.push(postEl);
+
+    for (const scope of scopes) {
+      const bm = scope.querySelector('[data-testid="postBookmarkBtn"]');
+      const sh = scope.querySelector('[data-testid="postShareBtn"]');
+      const dd = scope.querySelector('[data-testid="postDropdownBtn"]');
+      const anchors = [bm, sh, dd].filter(Boolean);
+      if (anchors.length === 0) continue;
+
+      // 寻找同时包含书签 / 分享 / ··· 的最近公共祖先（不含左侧回复/点赞按钮）
+      let node = anchors[0].parentElement;
+      for (let i = 0; i < 5 && node && node !== postEl; i++) {
+        const hasAll = anchors.every((a) => node.contains(a));
+        const hasLeft = Boolean(node.querySelector('[data-testid="likeBtn"], [data-testid="replyBtn"], [data-testid="repostBtn"]'));
+        if (hasAll && !hasLeft) {
+          return { container: node, bm, sh, dd, fallback: false };
+        }
+        node = node.parentElement;
+      }
+
+      // 兜底 1：若公共祖先查找失败，尝试取 dd/sh/bm 的上层非左侧容器
+      for (const anchor of [dd, sh, bm]) {
+        if (!anchor) continue;
+        let cand = anchor.parentElement;
+        for (let j = 0; j < 2 && cand && cand !== postEl; j++) {
+          const hasLeft = Boolean(cand.querySelector('[data-testid="likeBtn"], [data-testid="replyBtn"], [data-testid="repostBtn"]'));
+          if (!hasLeft) {
+            return { container: cand, bm, sh, dd, fallback: true };
+          }
+          cand = cand.parentElement;
+        }
+      }
+
+      // 兜底 2：直接挂在右侧按钮的父节点旁
+      const ref = dd || sh || bm;
+      if (ref && ref.parentElement) {
+        return { container: ref.parentElement, bm, sh, dd, fallback: true };
       }
     }
     return null;
@@ -871,7 +891,7 @@
     wrap.style.display = 'flex';
     wrap.style.alignItems = 'center';
     wrap.style.justifyContent = 'center';
-    wrap.style.margin = '0';
+    wrap.style.margin = rightInfo.fallback ? '0 0 0 4px' : '0';
     wrap.style.padding = '0';
 
     btn.style.flex = '0 0 auto';
@@ -921,7 +941,7 @@
       const rightInfo = findRightActionGroup(postEl, bar);
       const existing = postEl.querySelector(`.${BTN_CLASS}`);
       if (existing) {
-        if (bar) syncButtonColor(existing, bar);
+        syncButtonColor(existing, bar || (rightInfo && rightInfo.container) || postEl);
         if (rightInfo) {
           const wrap = existing.closest(`.${WRAP_CLASS}`);
           if (wrap) {
@@ -934,7 +954,7 @@
         }
         continue;
       }
-      if (!hasMediaElement(postEl) || !bar || !rightInfo) continue;
+      if (!hasMediaElement(postEl) || !rightInfo) continue;
 
       const wrap = document.createElement('div');
       wrap.className = WRAP_CLASS;
@@ -955,7 +975,7 @@
 
       wrap.appendChild(btn);
       placeDownloadInRightGroup(wrap, btn, rightInfo);
-      syncButtonColor(btn, bar);
+      syncButtonColor(btn, bar || rightInfo.container || postEl);
     }
   }
 
