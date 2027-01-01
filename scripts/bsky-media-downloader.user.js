@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky 媒体原图/视频下载器
 // @namespace    https://github.com/Penrix/userscripts
-// @version      1.0.8
+// @version      1.0.9
 // @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
 // @author       Penrix
 // @license      MIT
@@ -968,10 +968,49 @@
     matchRightIconStyle(wrap, btn, rightInfo);
   }
 
-  function scanAndInject() {
-    const posts = document.querySelectorAll(
+  function findPostContainers() {
+    const seen = new Set();
+    const out = [];
+
+    // 1. 优先收录带已知 data-testid 的帖子容器（首页 / 个人页 / 详情页）
+    const known = document.querySelectorAll(
       '[data-testid^="feedItem-by-"], [data-testid^="postThreadItem-by-"], [data-testid="postThreadItem"]'
     );
+    for (const el of known) {
+      if (!seen.has(el)) {
+        seen.add(el);
+        out.push(el);
+      }
+    }
+
+    // 2. 通用兜底：从互动按钮反推单个帖子容器，覆盖 #话题页 / 搜索页 / 收藏(/saved) / 自定义 Feed 等无 data-testid 的列表
+    const anchors = document.querySelectorAll('[data-testid="likeBtn"], [data-testid="replyBtn"], [data-testid="repostBtn"]');
+    for (const anchor of anchors) {
+      // 如果已经在已知帖子容器里，跳过
+      if (anchor.closest('[data-testid^="feedItem-by-"], [data-testid^="postThreadItem-by-"], [data-testid="postThreadItem"]')) {
+        continue;
+      }
+
+      let best = null;
+      let node = anchor.parentElement;
+      for (let i = 0; i < 12 && node && node !== document.body && node !== document.documentElement; i++) {
+        const likeCount = node.querySelectorAll('[data-testid="likeBtn"]').length;
+        if (likeCount > 1) break;
+        best = node;
+        node = node.parentElement;
+      }
+
+      if (best && !seen.has(best)) {
+        seen.add(best);
+        out.push(best);
+      }
+    }
+
+    return out;
+  }
+
+  function scanAndInject() {
+    const posts = findPostContainers();
 
     for (const postEl of posts) {
       const bar = findActionBar(postEl);
