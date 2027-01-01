@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky 媒体原图/视频下载器
 // @namespace    https://github.com/Penrix/userscripts
-// @version      1.0.4
+// @version      1.0.5
 // @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
 // @author       Penrix
 // @license      MIT
@@ -61,10 +61,12 @@
   function injectStyle() {
     const css = `
       .${WRAP_CLASS} {
-        display: inline-flex;
-        align-items: center;
-        justify-content: flex-start;
-        flex-shrink: 0;
+        display: flex;
+        align-items: stretch;
+        justify-content: center;
+        flex: 0 0 auto;
+        width: 28px;
+        height: 28px;
         box-sizing: border-box;
         margin: 0;
         padding: 0;
@@ -72,12 +74,13 @@
       .${BTN_CLASS} {
         appearance: none;
         -webkit-appearance: none;
-        display: inline-flex;
+        display: flex;
         align-items: center;
         justify-content: center;
-        min-width: 26px;
-        height: 26px;
-        padding: 4px;
+        flex: 0 0 auto;
+        width: 28px;
+        height: 28px;
+        padding: 5px;
         margin: 0;
         border: none;
         border-radius: 999px;
@@ -85,7 +88,6 @@
         color: var(--penrix-bsky-dl-color, rgb(66, 87, 108));
         opacity: 1;
         cursor: pointer;
-        flex-shrink: 0;
         box-sizing: border-box;
         touch-action: manipulation;
         -webkit-tap-highlight-color: transparent;
@@ -816,61 +818,97 @@
     }
   }
 
-  function directChildInBar(bar, el) {
-    if (!bar || !el) return null;
+  function directChildInContainer(container, el) {
+    if (!container || !el) return null;
     let node = el;
-    while (node && node.parentElement && node.parentElement !== bar) {
+    while (node && node.parentElement && node.parentElement !== container) {
       node = node.parentElement;
     }
-    return node && node.parentElement === bar ? node : null;
+    return node && node.parentElement === container ? node : null;
   }
 
-  function matchSiblingWrapperStyle(wrap, btn, bar) {
-    // 优先参考原生无计数小图标按钮（分享 / 书签 / 更多）以保持手机窄屏下等距排布
-    const refBtn =
-      bar.querySelector('[data-testid="postShareBtn"]') ||
-      bar.querySelector('[data-testid="postBookmarkBtn"]') ||
-      bar.querySelector('[data-testid="postDropdownBtn"]') ||
-      bar.querySelector('[data-testid="likeBtn"]') ||
-      bar.querySelector('[data-testid="replyBtn"]');
-    const refWrap = directChildInBar(bar, refBtn);
-    if (refWrap) {
-      const cs = getComputedStyle(refWrap);
-      if (cs.flex && cs.flex !== '0 1 auto') {
-        wrap.style.flex = cs.flex;
-      } else {
-        wrap.style.flex = '1 1 0%';
-      }
-      wrap.style.minWidth = '0';
-      wrap.style.display = 'inline-flex';
-      wrap.style.alignItems = cs.alignItems || 'center';
-      wrap.style.justifyContent = cs.justifyContent || 'flex-start';
-      if (cs.marginLeft) wrap.style.marginLeft = cs.marginLeft;
-      if (cs.marginRight) wrap.style.marginRight = cs.marginRight;
-    } else {
-      wrap.style.flex = '1 1 0%';
-      wrap.style.minWidth = '0';
-      wrap.style.display = 'inline-flex';
-      wrap.style.alignItems = 'center';
-      wrap.style.justifyContent = 'flex-start';
-    }
+  function findRightActionGroup(postEl, bar) {
+    const scope = bar || postEl;
+    const bm = scope.querySelector('[data-testid="postBookmarkBtn"]');
+    const sh = scope.querySelector('[data-testid="postShareBtn"]');
+    const dd = scope.querySelector('[data-testid="postDropdownBtn"]');
+    const anchors = [bm, sh, dd].filter(Boolean);
+    if (anchors.length === 0) return null;
 
-    if (refBtn && btn) {
-      const bcs = getComputedStyle(refBtn);
-      if (bcs.padding && bcs.padding !== '0px') {
-        btn.style.padding = bcs.padding;
+    // 寻找同时包含书签 / 分享 / ··· 的最近公共祖先（即 Bluesky 右侧图标容器，不含点赞按钮）
+    const first = anchors[0];
+    let node = first.parentElement;
+    for (let i = 0; i < 4 && node && node !== postEl; i++) {
+      const hasAll = anchors.every((a) => node.contains(a));
+      const hasLike = Boolean(node.querySelector('[data-testid="likeBtn"], [data-testid="replyBtn"]'));
+      if (hasAll && !hasLike) {
+        return { container: node, bm, sh, dd };
       }
-      const refSvg = refBtn.querySelector('svg');
-      const btnSvg = btn.querySelector('svg');
-      if (refSvg && btnSvg) {
-        const rect = refSvg.getBoundingClientRect();
-        if (rect.width >= 14 && rect.width <= 24) {
-          const sz = `${Math.round(rect.width)}px`;
-          btnSvg.style.width = sz;
-          btnSvg.style.height = sz;
-        }
+      node = node.parentElement;
+    }
+    // 兜底：若只存在其中 1 个，取其直接非互动容器的父级
+    if (anchors.length >= 2 && dd && dd.parentElement && dd.parentElement.parentElement) {
+      const cand = dd.parentElement.parentElement;
+      if (!cand.querySelector('[data-testid="likeBtn"], [data-testid="replyBtn"]')) {
+        return { container: cand, bm, sh, dd };
       }
     }
+    return null;
+  }
+
+  function matchRightIconStyle(wrap, btn, rightInfo) {
+    const refBtn = rightInfo.sh || rightInfo.bm || rightInfo.dd;
+    if (!refBtn) return;
+
+    const bcs = getComputedStyle(refBtn);
+    const br = refBtn.getBoundingClientRect();
+    const w = br.width >= 24 && br.width <= 36 ? Math.round(br.width) : 28;
+    const h = br.height >= 24 && br.height <= 36 ? Math.round(br.height) : 28;
+
+    wrap.style.flex = '0 0 auto';
+    wrap.style.width = `${w}px`;
+    wrap.style.height = `${h}px`;
+    wrap.style.display = 'flex';
+    wrap.style.alignItems = 'center';
+    wrap.style.justifyContent = 'center';
+    wrap.style.margin = '0';
+    wrap.style.padding = '0';
+
+    btn.style.flex = '0 0 auto';
+    btn.style.width = `${w}px`;
+    btn.style.height = `${h}px`;
+    btn.style.padding = bcs.padding && bcs.padding !== '0px' ? bcs.padding : '5px';
+    btn.style.margin = '0';
+
+    const refSvg = refBtn.querySelector('svg');
+    const btnSvg = btn.querySelector('svg');
+    if (refSvg && btnSvg) {
+      const sr = refSvg.getBoundingClientRect();
+      if (sr.width >= 14 && sr.width <= 22) {
+        const sz = `${Math.round(sr.width)}px`;
+        btnSvg.style.width = sz;
+        btnSvg.style.height = sz;
+      }
+    }
+  }
+
+  function placeDownloadInRightGroup(wrap, btn, rightInfo) {
+    const { container, dd, sh, bm } = rightInfo;
+    const ddChild = directChildInContainer(container, dd);
+    const shChild = directChildInContainer(container, sh);
+    const bmChild = directChildInContainer(container, bm);
+
+    // 放入右侧容器内，顺序为：[书签] [分享] [下载] [···]，与原生按钮共享同一个 gap
+    if (ddChild) {
+      container.insertBefore(wrap, ddChild);
+    } else if (shChild && shChild.nextSibling) {
+      container.insertBefore(wrap, shChild.nextSibling);
+    } else if (bmChild && bmChild.nextSibling) {
+      container.insertBefore(wrap, bmChild.nextSibling);
+    } else {
+      container.appendChild(wrap);
+    }
+    matchRightIconStyle(wrap, btn, rightInfo);
   }
 
   function scanAndInject() {
@@ -880,16 +918,23 @@
 
     for (const postEl of posts) {
       const bar = findActionBar(postEl);
+      const rightInfo = findRightActionGroup(postEl, bar);
       const existing = postEl.querySelector(`.${BTN_CLASS}`);
       if (existing) {
-        if (bar) {
-          syncButtonColor(existing, bar);
+        if (bar) syncButtonColor(existing, bar);
+        if (rightInfo) {
           const wrap = existing.closest(`.${WRAP_CLASS}`);
-          if (wrap) matchSiblingWrapperStyle(wrap, existing, bar);
+          if (wrap) {
+            if (wrap.parentElement !== rightInfo.container) {
+              placeDownloadInRightGroup(wrap, existing, rightInfo);
+            } else {
+              matchRightIconStyle(wrap, existing, rightInfo);
+            }
+          }
         }
         continue;
       }
-      if (!hasMediaElement(postEl) || !bar) continue;
+      if (!hasMediaElement(postEl) || !bar || !rightInfo) continue;
 
       const wrap = document.createElement('div');
       wrap.className = WRAP_CLASS;
@@ -909,26 +954,7 @@
       });
 
       wrap.appendChild(btn);
-
-      // 保留原生分享按钮，将下载按钮放在书签/分享之后、··· 之前，保持与原生图标等距协调
-      const dropdownBtn = bar.querySelector('[data-testid="postDropdownBtn"]') || postEl.querySelector('[data-testid="postDropdownBtn"]');
-      const dropdownWrap = directChildInBar(bar, dropdownBtn);
-      const shareBtn = bar.querySelector('[data-testid="postShareBtn"]');
-      const shareWrap = directChildInBar(bar, shareBtn);
-      const bookmarkBtn = bar.querySelector('[data-testid="postBookmarkBtn"]');
-      const bookmarkWrap = directChildInBar(bar, bookmarkBtn);
-
-      if (dropdownWrap) {
-        bar.insertBefore(wrap, dropdownWrap);
-      } else if (shareWrap && shareWrap.nextSibling) {
-        bar.insertBefore(wrap, shareWrap.nextSibling);
-      } else if (bookmarkWrap && bookmarkWrap.nextSibling) {
-        bar.insertBefore(wrap, bookmarkWrap.nextSibling);
-      } else {
-        bar.appendChild(wrap);
-      }
-
-      matchSiblingWrapperStyle(wrap, btn, bar);
+      placeDownloadInRightGroup(wrap, btn, rightInfo);
       syncButtonColor(btn, bar);
     }
   }
