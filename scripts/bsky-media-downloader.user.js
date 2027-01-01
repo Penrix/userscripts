@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky 媒体原图/视频下载器
 // @namespace    https://github.com/Penrix/userscripts
-// @version      1.1.0
+// @version      1.2.0
 // @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
 // @author       Penrix
 // @license      MIT
@@ -31,6 +31,12 @@
   const TOAST_ID = 'penrix-bsky-dl-toast';
   const STORAGE_PREFER_BLOB = 'penrix_bsky_dl_prefer_blob_v1';
   const STORAGE_DL_HISTORY = 'penrix_bsky_dl_history_v1';
+  const STORAGE_SUBFOLDER = 'penrix_bsky_dl_subfolder_v1';
+  const BATCH_BTN_ID = 'penrix-bsky-batch-btn';
+  const BATCH_BAR_ID = 'penrix-bsky-batch-bar';
+  const BATCH_PAGE_LIMIT = 5;
+  const BATCH_ITEM_DELAY_MS = 1500;
+  const BATCH_PAGE_DELAY_MS = 1200;
   const MAX_HISTORY_KEYS = 5000;
   const RE_DOWNLOAD_CONFIRM_MS = 3000;
   const WRAP_CLASS = 'penrix-bsky-dl-wrap';
@@ -47,6 +53,28 @@
   const reDownloadConfirmMap = new Map();
   let dlHistoryList = [];
   let dlHistorySet = new Set();
+  let batchRunning = false;
+  let batchAbort = false;
+
+  function isSubfolderEnabled() {
+    try {
+      const raw = localStorage.getItem(STORAGE_SUBFOLDER);
+      if (raw === null) return true; // 默认开启按作者分目录
+      return raw !== '0' && raw !== 'false';
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function getCurrentProfileActor() {
+    const m = location.pathname.match(/^\/profile\/([^/?#]+)\/?$/);
+    if (!m || !m[1]) return null;
+    try {
+      return decodeURIComponent(m[1]).trim();
+    } catch (_) {
+      return m[1].trim();
+    }
+  }
 
   function loadDlHistory() {
     try {
@@ -267,6 +295,69 @@
       }
       #${TOAST_ID}[data-show="1"] {
         opacity: 1;
+      }
+      #${BATCH_BTN_ID} {
+        position: fixed;
+        left: 14px;
+        bottom: 72px;
+        z-index: 2147483638;
+        height: 34px;
+        padding: 0 12px;
+        border: 1px solid rgba(16, 131, 254, 0.28);
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.94);
+        color: #1083fe;
+        font-size: 12px;
+        font-weight: 700;
+        font-family: system-ui, -apple-system, sans-serif;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+        display: none;
+        align-items: center;
+        gap: 4px;
+        cursor: pointer;
+        touch-action: manipulation;
+        -webkit-tap-highlight-color: transparent;
+      }
+      #${BATCH_BTN_ID}[data-show="1"] { display: inline-flex; }
+      #${BATCH_BTN_ID}[data-running="1"] {
+        background: #1083fe;
+        color: #ffffff;
+      }
+      #${BATCH_BAR_ID} {
+        position: fixed;
+        left: 12px;
+        right: 12px;
+        bottom: 72px;
+        z-index: 2147483644;
+        background: rgba(18, 22, 28, 0.94);
+        color: #f8fafc;
+        border-radius: 14px;
+        padding: 10px 12px;
+        font-size: 12px;
+        font-family: system-ui, -apple-system, sans-serif;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      #${BATCH_BAR_ID}[data-show="1"] { display: flex; }
+      #${BATCH_BAR_ID} .pb-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex: 1 1 auto;
+      }
+      #${BATCH_BAR_ID} .pb-stop {
+        border: none;
+        border-radius: 8px;
+        padding: 5px 10px;
+        background: #ef4444;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        flex: 0 0 auto;
       }
     `;
 
@@ -831,11 +922,14 @@
     throw lastErr || new Error('没有可用的媒体下载地址');
   }
 
-  function triggerSave(blob, filename) {
+  function triggerSave(blob, filename, authorHandle) {
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = objUrl;
     a.download = filename;
+    if (isSubfolderEnabled() && authorHandle) {
+      a.setAttribute('data-subfolder', sanitizeName(String(authorHandle).replace(/^@+/, '')));
+    }
     a.style.display = 'none';
     (document.body || document.documentElement).appendChild(a);
     a.click();
@@ -939,7 +1033,7 @@
           const safeRkey = sanitizeName(item.rkey);
           const filename = `bsky_${safeHandle}_${safeRkey}_${item.index}.${ext}`;
 
-          triggerSave(blob, filename);
+          triggerSave(blob, filename, item.handle);
           addHistoryKey(getItemHistoryKey(item));
           succeededItems.push(item);
           ok++;
@@ -1158,6 +1252,7 @@
   }
 
   function scanAndInject() {
+    ensureBatchUI();
     const posts = findPostContainers();
 
     for (const postEl of posts) {
@@ -1204,6 +1299,144 @@
       applyUniformRowLayout(postEl, bar, rightInfo);
       syncButtonColor(btn, bar || rightInfo.container || postEl);
       syncDownloadedVisual(btn, postEl);
+    }
+  }
+
+  function ensureBatchUI() {
+    let btn = document.getElementById(BATCH_BTN_ID);
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.id = BATCH_BTN_ID;
+      btn.type = 'button';
+      btn.textContent = '↓ 批量下载';
+      btn.setAttribute('aria-label', '批量增量下载此作者媒体');
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (batchRunning) {
+          batchAbort = true;
+          updateBatchBar('正在停止...');
+        } else {
+          const actor = getCurrentProfileActor();
+          if (actor) runProfileBatchDownload(actor);
+        }
+      });
+      (document.body || document.documentElement).appendChild(btn);
+    }
+
+    let bar = document.getElementById(BATCH_BAR_ID);
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = BATCH_BAR_ID;
+      bar.innerHTML = '<span class="pb-text">准备中...</span><button type="button" class="pb-stop">停止</button>';
+      bar.querySelector('.pb-stop').addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        batchAbort = true;
+        updateBatchBar('正在停止...');
+      });
+      (document.body || document.documentElement).appendChild(bar);
+    }
+
+    const actor = getCurrentProfileActor();
+    btn.setAttribute('data-show', (!batchRunning && actor) ? '1' : '0');
+    btn.setAttribute('data-running', batchRunning ? '1' : '0');
+  }
+
+  function updateBatchBar(text, show = true) {
+    ensureBatchUI();
+    const bar = document.getElementById(BATCH_BAR_ID);
+    const btn = document.getElementById(BATCH_BTN_ID);
+    if (bar) {
+      const txt = bar.querySelector('.pb-text');
+      if (txt) txt.textContent = text;
+      bar.setAttribute('data-show', show ? '1' : '0');
+    }
+    if (btn) {
+      btn.setAttribute('data-show', (!show && getCurrentProfileActor()) ? '1' : '0');
+    }
+  }
+
+  async function runProfileBatchDownload(actor) {
+    if (batchRunning) return;
+    batchRunning = true;
+    batchAbort = false;
+    let cursor = '';
+    const queue = [];
+    let skipped = 0;
+    let saved = 0;
+    let failed = 0;
+
+    try {
+      updateBatchBar(`@${actor} 正在读取媒体列表...`, true);
+      for (let page = 0; page < BATCH_PAGE_LIMIT; page++) {
+        if (batchAbort) break;
+        const apiUrl = `${PUBLIC_API}/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}&filter=posts_with_media&limit=30`
+          + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
+        const data = await fetchJSON(apiUrl);
+        const feed = Array.isArray(data?.feed) ? data.feed : [];
+        for (const entry of feed) {
+          const post = entry?.post;
+          if (!post) continue;
+          const items = extractMediaFromPost(post, '');
+          for (const it of items) {
+            const key = getItemHistoryKey(it);
+            if (key && dlHistorySet.has(key)) {
+              skipped++;
+            } else {
+              queue.push({ item: it, ref: { actor: it.handle || actor, rkey: it.rkey } });
+            }
+          }
+        }
+        cursor = data?.cursor || '';
+        updateBatchBar(`@${actor} 待下 ${queue.length} · 跳过 ${skipped}（第 ${page + 1} 页）`, true);
+        if (!cursor || feed.length === 0) break;
+        await sleep(BATCH_PAGE_DELAY_MS);
+      }
+
+      if (queue.length === 0) {
+        updateBatchBar(`@${actor} 无新增媒体（已跳过 ${skipped}）`, true);
+        showToast(`没有新增媒体（已跳过 ${skipped} 项）`);
+        setTimeout(() => updateBatchBar('', false), 2600);
+        return;
+      }
+
+      for (let i = 0; i < queue.length; i++) {
+        if (batchAbort) break;
+        const { item, ref } = queue[i];
+        updateBatchBar(`@${actor} ${i + 1}/${queue.length} · 已存 ${saved} · 跳过 ${skipped} · 失败 ${failed}`, true);
+        try {
+          const { blob, mime, url } = await downloadBlobWithFallback(item);
+          const ext = extFromMimeOrUrl(mime, url);
+          const filename = `bsky_${sanitizeName(item.handle)}_${sanitizeName(item.rkey)}_${item.index}.${ext}`;
+          triggerSave(blob, filename, item.handle);
+          addHistoryKey(getItemHistoryKey(item));
+          addHistoryKey(getPostRefKey(ref));
+          saveDlHistory();
+          saved++;
+        } catch (_) {
+          failed++;
+        }
+        if (i + 1 < queue.length && !batchAbort) {
+          await sleep(BATCH_ITEM_DELAY_MS);
+        }
+      }
+
+      const doneMsg = batchAbort
+        ? `已停止：已存 ${saved} · 跳过 ${skipped} · 失败 ${failed}`
+        : `批量完成：已存 ${saved} · 跳过 ${skipped} · 失败 ${failed}`;
+      updateBatchBar(doneMsg, true);
+      showToast(doneMsg, 3200);
+      setTimeout(() => updateBatchBar('', false), 3200);
+    } catch (err) {
+      const msg = `批量失败：${err && err.message ? err.message : err}`;
+      updateBatchBar(msg, true);
+      showToast(msg, 3600);
+      setTimeout(() => updateBatchBar('', false), 3200);
+    } finally {
+      batchRunning = false;
+      batchAbort = false;
+      ensureBatchUI();
     }
   }
 
