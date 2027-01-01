@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky 媒体原图/视频下载器
 // @namespace    https://github.com/Penrix/userscripts
-// @version      1.0.7
+// @version      1.0.8
 // @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
 // @author       Penrix
 // @license      MIT
@@ -31,6 +31,9 @@
   const TOAST_ID = 'penrix-bsky-dl-toast';
   const STORAGE_PREFER_BLOB = 'penrix_bsky_dl_prefer_blob_v1';
   const WRAP_CLASS = 'penrix-bsky-dl-wrap';
+  const ROW_CLASS = 'penrix-bsky-dl-row';
+  const LEFT_CLASS = 'penrix-bsky-dl-left';
+  const RIGHT_CLASS = 'penrix-bsky-dl-right';
   const PUBLIC_API = 'https://public.api.bsky.app';
   const FALLBACK_PDS = 'https://bsky.social';
 
@@ -60,6 +63,25 @@
 
   function injectStyle() {
     const css = `
+      .${ROW_CLASS} {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        justify-content: space-between !important;
+        align-items: center !important;
+        gap: 0px !important;
+        width: 100% !important;
+      }
+      .${LEFT_CLASS},
+      .${RIGHT_CLASS} {
+        display: contents !important;
+      }
+      .${LEFT_CLASS} > * {
+        flex: 0 0 auto !important;
+      }
+      .${LEFT_CLASS} > *:empty {
+        display: none !important;
+      }
       .${WRAP_CLASS} {
         display: flex;
         align-items: stretch;
@@ -876,6 +898,21 @@
     return null;
   }
 
+  function applyUniformRowLayout(postEl, bar, rightInfo) {
+    if (!bar || !rightInfo || !rightInfo.container) return;
+    const leftGroup = bar;
+    const rightGroup = rightInfo.container;
+    if (leftGroup === rightGroup) return;
+
+    // 仅在左侧互动组与右侧操作组共享同一个直接父级行容器时扁平化
+    const row = leftGroup.parentElement;
+    if (!row || row === postEl || rightGroup.parentElement !== row) return;
+
+    row.classList.add(ROW_CLASS);
+    leftGroup.classList.add(LEFT_CLASS);
+    rightGroup.classList.add(RIGHT_CLASS);
+  }
+
   function matchRightIconStyle(wrap, btn, rightInfo) {
     const refBtn = rightInfo.sh || rightInfo.bm || rightInfo.dd;
     if (!refBtn) return;
@@ -950,6 +987,7 @@
             } else {
               matchRightIconStyle(wrap, existing, rightInfo);
             }
+            applyUniformRowLayout(postEl, bar, rightInfo);
           }
         }
         continue;
@@ -975,6 +1013,7 @@
 
       wrap.appendChild(btn);
       placeDownloadInRightGroup(wrap, btn, rightInfo);
+      applyUniformRowLayout(postEl, bar, rightInfo);
       syncButtonColor(btn, bar || rightInfo.container || postEl);
     }
   }
