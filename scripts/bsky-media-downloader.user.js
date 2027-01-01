@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesky 媒体原图/视频下载器
 // @namespace    https://github.com/Penrix/userscripts
-// @version      1.0.6
+// @version      1.0.7
 // @description  为 Bluesky (bsky.app) 帖子操作栏注入一键下载按钮：支持原图/原视频（AT Protocol com.atproto.sync.getBlob）、CDN 高清大图回退及 GIF 下载，适配桌面与手机 Edge / Android Tampermonkey 深浅色主题，无外部依赖。
 // @author       Penrix
 // @license      MIT
@@ -918,15 +918,15 @@
     const shChild = directChildInContainer(container, sh);
     const bmChild = directChildInContainer(container, bm);
 
-    // 放入右侧容器内，顺序为：[书签] [分享] [下载] [···]，与原生按钮共享同一个 gap
-    if (ddChild) {
+    // 放入右侧容器内，作为第一个子元素，顺序为：[点赞] [下载] [书签] [分享] [···]
+    if (bmChild) {
+      container.insertBefore(wrap, bmChild);
+    } else if (shChild) {
+      container.insertBefore(wrap, shChild);
+    } else if (ddChild) {
       container.insertBefore(wrap, ddChild);
-    } else if (shChild && shChild.nextSibling) {
-      container.insertBefore(wrap, shChild.nextSibling);
-    } else if (bmChild && bmChild.nextSibling) {
-      container.insertBefore(wrap, bmChild.nextSibling);
     } else {
-      container.appendChild(wrap);
+      container.insertBefore(wrap, container.firstChild || null);
     }
     matchRightIconStyle(wrap, btn, rightInfo);
   }
